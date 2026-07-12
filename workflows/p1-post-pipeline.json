@@ -1,0 +1,203 @@
+{
+  "id": "uD4H2xaRC6DjmuiY",
+  "name": "p1-post-pipeline",
+  "nodes": [
+    {
+      "id": "note-1",
+      "name": "Ghi chú",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [80, 0],
+      "parameters": {
+        "content": "## P1 — Đăng bài có duyệt (PLAN §1, §5)\nForm (chọn dự án + yêu cầu) → lấy dữ liệu APPROVED → Opus soạn bài → lưu posts (pending_approval) → owner duyệt Telegram → Approve: đăng Graph API + cập nhật published / Reject: cập nhật rejected.\n\nGộp C3+C4+C5 thành 1 workflow vì Send-and-Wait giữ execution liền mạch.\n\nCần credential: Postgres, Anthropic (HTTP predefined), Telegram, Facebook Graph API.\nTODO: đính kèm ảnh từ project_images khi đăng; vòng lặp soạn lại khi reject kèm lý do.",
+        "height": 300,
+        "width": 480
+      }
+    },
+    {
+      "id": "form",
+      "name": "Form yêu cầu bài",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [140, 420],
+      "parameters": {
+        "formTitle": "Tạo bài đăng",
+        "formFields": {
+          "values": [
+            { "fieldLabel": "project_slug", "fieldType": "text", "requiredField": true },
+            { "fieldLabel": "request", "fieldType": "textarea", "requiredField": true }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "pg-project",
+      "name": "Lấy dự án (chỉ approved)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [360, 420],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM projects WHERE slug = $1 AND status = 'approved';",
+        "options": {
+          "queryReplacement": "={{ $json.project_slug }}"
+        }
+      }
+    },
+    {
+      "id": "read-prompt",
+      "name": "Đọc prompt P1",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [360, 600],
+      "parameters": {
+        "fileSelector": "/home/node/prompts/p1-writer.md",
+        "options": {}
+      }
+    },
+    {
+      "id": "prompt-text",
+      "name": "Prompt thành text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [580, 600],
+      "parameters": { "operation": "text", "options": {} }
+    },
+    {
+      "id": "claude",
+      "name": "Soạn bài (Opus)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [800, 420],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "anthropic-version", "value": "2023-06-01" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'claude-opus-4-8', max_tokens: 2048, system: $('Prompt thành text').item.json.data, messages: [{ role: 'user', content: 'YÊU CẦU NỘI DUNG:\\n' + $('Form yêu cầu bài').item.json.request + '\\n\\nDỮ LIỆU DỰ ÁN:\\n' + JSON.stringify($('Lấy dự án (chỉ approved)').item.json) }] }) }}",
+        "options": { "timeout": 300000 }
+      }
+    },
+    {
+      "id": "pg-save-draft",
+      "name": "Lưu bài (pending_approval)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1020, 420],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO posts (project_id, request, content, status) VALUES ($1, $2, $3, 'pending_approval') RETURNING id, content;",
+        "options": {
+          "queryReplacement": "={{ $('Lấy dự án (chỉ approved)').item.json.id }},{{ $('Form yêu cầu bài').item.json.request }},{{ $json.content[0].text }}"
+        }
+      }
+    },
+    {
+      "id": "tg-approve",
+      "name": "Owner duyệt bài",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1240, 420],
+      "parameters": {
+        "operation": "sendAndWait",
+        "chatId": "YOUR_CHAT_ID",
+        "message": "=📝 BÀI CHỜ DUYỆT (#{{ $json.id }})\n\n{{ $json.content }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "if-ok",
+      "name": "Approve?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1460, 420],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "loose", "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.data?.approved ?? $json.approved }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fb-publish",
+      "name": "Đăng lên Page",
+      "type": "n8n-nodes-base.facebookGraphApi",
+      "typeVersion": 1,
+      "position": [1680, 300],
+      "parameters": {
+        "httpRequestMethod": "POST",
+        "graphApiVersion": "v21.0",
+        "node": "me",
+        "edge": "feed",
+        "options": {
+          "queryParameters": {
+            "parameter": [
+              { "name": "message", "value": "={{ $('Lưu bài (pending_approval)').item.json.content }}" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "pg-published",
+      "name": "Cập nhật published",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1900, 300],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status='published', fb_post_id=$1, published_at=now(), updated_at=now() WHERE id=$2;",
+        "options": {
+          "queryReplacement": "={{ $json.id }},{{ $('Lưu bài (pending_approval)').item.json.id }}"
+        }
+      }
+    },
+    {
+      "id": "pg-rejected",
+      "name": "Cập nhật rejected",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1680, 560],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status='rejected', updated_at=now() WHERE id=$1;",
+        "options": {
+          "queryReplacement": "={{ $('Lưu bài (pending_approval)').item.json.id }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Form yêu cầu bài": { "main": [[{ "node": "Lấy dự án (chỉ approved)", "type": "main", "index": 0 }]] },
+    "Lấy dự án (chỉ approved)": { "main": [[{ "node": "Đọc prompt P1", "type": "main", "index": 0 }]] },
+    "Đọc prompt P1": { "main": [[{ "node": "Prompt thành text", "type": "main", "index": 0 }]] },
+    "Prompt thành text": { "main": [[{ "node": "Soạn bài (Opus)", "type": "main", "index": 0 }]] },
+    "Soạn bài (Opus)": { "main": [[{ "node": "Lưu bài (pending_approval)", "type": "main", "index": 0 }]] },
+    "Lưu bài (pending_approval)": { "main": [[{ "node": "Owner duyệt bài", "type": "main", "index": 0 }]] },
+    "Owner duyệt bài": { "main": [[{ "node": "Approve?", "type": "main", "index": 0 }]] },
+    "Approve?": {
+      "main": [
+        [{ "node": "Đăng lên Page", "type": "main", "index": 0 }],
+        [{ "node": "Cập nhật rejected", "type": "main", "index": 0 }]
+      ]
+    },
+    "Đăng lên Page": { "main": [[{ "node": "Cập nhật published", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false
+}

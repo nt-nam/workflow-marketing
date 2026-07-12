@@ -1,0 +1,82 @@
+{
+  "id": "jrmOot3qZT5tsInT",
+  "name": "monitor-stuck-posts",
+  "nodes": [
+    {
+      "id": "note-1",
+      "name": "Ghi chú",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 40],
+      "parameters": {
+        "content": "## Quét bài kẹt (PLAN §7)\nHằng ngày 08:00: tìm bài `approved` >24h chưa đăng\nhoặc `pending_approval` >48h chưa duyệt → nhắc Telegram.\n\nCần: credential Postgres (DB marketing) + Telegram + YOUR_CHAT_ID.",
+        "height": 220,
+        "width": 380
+      }
+    },
+    {
+      "id": "schedule",
+      "name": "Hằng ngày 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 340],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "days", "triggerAtHour": 8 }]
+        }
+      }
+    },
+    {
+      "id": "pg-query",
+      "name": "Tìm bài kẹt",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [440, 340],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, status, request, updated_at FROM posts WHERE (status = 'approved' AND updated_at < now() - interval '24 hours') OR (status = 'pending_approval' AND updated_at < now() - interval '48 hours') ORDER BY updated_at;",
+        "options": {}
+      }
+    },
+    {
+      "id": "if-any",
+      "name": "Có bài kẹt?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [680, 340],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": { "type": "number", "operation": "exists", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "tg-remind",
+      "name": "Nhắc qua Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [920, 240],
+      "parameters": {
+        "chatId": "YOUR_CHAT_ID",
+        "text": "=⏰ Bài #{{ $json.id }} đang kẹt ở trạng thái `{{ $json.status }}` từ {{ $json.updated_at }}.\nYêu cầu gốc: {{ $json.request }}",
+        "additionalFields": {}
+      }
+    }
+  ],
+  "connections": {
+    "Hằng ngày 08:00": { "main": [[{ "node": "Tìm bài kẹt", "type": "main", "index": 0 }]] },
+    "Tìm bài kẹt": { "main": [[{ "node": "Có bài kẹt?", "type": "main", "index": 0 }]] },
+    "Có bài kẹt?": { "main": [[{ "node": "Nhắc qua Telegram", "type": "main", "index": 0 }], []] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false
+}

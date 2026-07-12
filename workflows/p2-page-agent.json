@@ -1,0 +1,218 @@
+{
+  "id": "kgvqDgnSYFGGaN30",
+  "name": "p2-page-agent",
+  "nodes": [
+    {
+      "id": "note-1",
+      "name": "Ghi chú",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [60, 0],
+      "parameters": {
+        "content": "## P2 — AI Agent trực page (PLAN §1, §2, §4)\nWebhook Facebook (feed + messages) → phân loại comment/tin nhắn → Sonnet trả lời theo guardrail (prompts/p2-agent.md) → needs_human=true thì báo owner, ngược lại tự trả lời.\n\nCần: Facebook Trigger (app credential + verify token, URL webhook = tunnel), Anthropic, Telegram, Postgres.\n\nQUAN TRỌNG (PLAN §2): app ở Development Mode chỉ nhận sự kiện từ admin/tester. Khách thật cần App Review.\n\nTODO: bước RAG (embedding câu hỏi bằng Gemini → query project_chunks) trước khi gọi Sonnet — hiện tạm truyền toàn bộ projects approved (đủ tốt khi <50 dự án).",
+        "height": 340,
+        "width": 500
+      }
+    },
+    {
+      "id": "fb-trigger",
+      "name": "Facebook Webhook",
+      "type": "n8n-nodes-base.facebookTrigger",
+      "typeVersion": 1,
+      "position": [120, 460],
+      "parameters": {
+        "object": "page",
+        "options": {}
+      }
+    },
+    {
+      "id": "route",
+      "name": "Phân loại sự kiện",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [340, 460],
+      "parameters": {
+        "jsCode": "// Chuẩn hoá webhook Facebook thành {kind, sender_id, text, comment_id}\nconst out = [];\nfor (const item of $input.all()) {\n  const entries = item.json.entry || [];\n  for (const entry of entries) {\n    for (const msg of entry.messaging || []) {\n      if (msg.message?.text && !msg.message?.is_echo) {\n        out.push({ json: { kind: 'message', sender_id: msg.sender.id, text: msg.message.text } });\n      }\n    }\n    for (const change of entry.changes || []) {\n      const v = change.value || {};\n      if (change.field === 'feed' && v.item === 'comment' && v.verb === 'add' && v.message) {\n        out.push({ json: { kind: 'comment', sender_id: v.from?.id, text: v.message, comment_id: v.comment_id } });\n      }\n    }\n  }\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "pg-context",
+      "name": "Lấy dữ liệu approved",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [560, 460],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT name, location, developer, price_range, legal_status, amenities, description FROM projects WHERE status = 'approved';",
+        "options": {}
+      }
+    },
+    {
+      "id": "read-prompt",
+      "name": "Đọc prompt P2",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [560, 660],
+      "parameters": {
+        "fileSelector": "/home/node/prompts/p2-agent.md",
+        "options": {}
+      }
+    },
+    {
+      "id": "prompt-text",
+      "name": "Prompt thành text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [780, 660],
+      "parameters": { "operation": "text", "options": {} }
+    },
+    {
+      "id": "claude",
+      "name": "Agent trả lời (Sonnet)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1000, 460],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "anthropic-version", "value": "2023-06-01" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 1024, system: $('Prompt thành text').item.json.data, messages: [{ role: 'user', content: 'DỮ LIỆU DỰ ÁN (đã kiểm duyệt):\\n' + JSON.stringify($('Lấy dữ liệu approved').all().map(i => i.json)) + '\\n\\nKÊNH: ' + $('Phân loại sự kiện').item.json.kind + '\\nKHÁCH HỎI: ' + $('Phân loại sự kiện').item.json.text }] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "parse",
+      "name": "Parse phản hồi",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1220, 460],
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.content[0].text;\nconst cleaned = raw.replace(/^```json\\s*/i, '').replace(/```\\s*$/, '').trim();\nlet data;\ntry { data = JSON.parse(cleaned); } catch (e) { data = { reply: '', needs_human: true, reason: 'AI trả về sai định dạng: ' + raw.slice(0, 200) }; }\ndata.kind = $('Phân loại sự kiện').item.json.kind;\ndata.sender_id = $('Phân loại sự kiện').item.json.sender_id;\ndata.comment_id = $('Phân loại sự kiện').item.json.comment_id || null;\ndata.question = $('Phân loại sự kiện').item.json.text;\nreturn [{ json: data }];"
+      }
+    },
+    {
+      "id": "if-human",
+      "name": "Cần người xử lý?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1440, 460],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "loose", "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needs_human }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "tg-human",
+      "name": "Báo owner",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1660, 340],
+      "parameters": {
+        "chatId": "YOUR_CHAT_ID",
+        "text": "=🙋 KHÁCH CẦN NGƯỜI TRẢ LỜI ({{ $json.kind }})\n\nCâu hỏi: {{ $json.question }}\nLý do AI chuyển: {{ $json.reason }}\nSender: {{ $json.sender_id }}{{ $json.comment_id ? ' | Comment: ' + $json.comment_id : '' }}",
+        "additionalFields": {}
+      }
+    },
+    {
+      "id": "if-kind",
+      "name": "Comment hay Messenger?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1660, 580],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.kind }}",
+              "rightValue": "comment",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fb-reply-comment",
+      "name": "Trả lời comment",
+      "type": "n8n-nodes-base.facebookGraphApi",
+      "typeVersion": 1,
+      "position": [1880, 480],
+      "parameters": {
+        "httpRequestMethod": "POST",
+        "graphApiVersion": "v21.0",
+        "node": "={{ $json.comment_id }}",
+        "edge": "comments",
+        "options": {
+          "queryParameters": {
+            "parameter": [{ "name": "message", "value": "={{ $json.reply }}" }]
+          }
+        }
+      }
+    },
+    {
+      "id": "fb-reply-msg",
+      "name": "Trả lời Messenger",
+      "type": "n8n-nodes-base.facebookGraphApi",
+      "typeVersion": 1,
+      "position": [1880, 680],
+      "parameters": {
+        "httpRequestMethod": "POST",
+        "graphApiVersion": "v21.0",
+        "node": "me",
+        "edge": "messages",
+        "options": {
+          "queryParameters": {
+            "parameter": [
+              { "name": "recipient", "value": "={{ JSON.stringify({ id: $json.sender_id }) }}" },
+              { "name": "message", "value": "={{ JSON.stringify({ text: $json.reply }) }}" },
+              { "name": "messaging_type", "value": "RESPONSE" }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Facebook Webhook": { "main": [[{ "node": "Phân loại sự kiện", "type": "main", "index": 0 }]] },
+    "Phân loại sự kiện": { "main": [[{ "node": "Lấy dữ liệu approved", "type": "main", "index": 0 }]] },
+    "Lấy dữ liệu approved": { "main": [[{ "node": "Đọc prompt P2", "type": "main", "index": 0 }]] },
+    "Đọc prompt P2": { "main": [[{ "node": "Prompt thành text", "type": "main", "index": 0 }]] },
+    "Prompt thành text": { "main": [[{ "node": "Agent trả lời (Sonnet)", "type": "main", "index": 0 }]] },
+    "Agent trả lời (Sonnet)": { "main": [[{ "node": "Parse phản hồi", "type": "main", "index": 0 }]] },
+    "Parse phản hồi": { "main": [[{ "node": "Cần người xử lý?", "type": "main", "index": 0 }]] },
+    "Cần người xử lý?": {
+      "main": [
+        [{ "node": "Báo owner", "type": "main", "index": 0 }],
+        [{ "node": "Comment hay Messenger?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Comment hay Messenger?": {
+      "main": [
+        [{ "node": "Trả lời comment", "type": "main", "index": 0 }],
+        [{ "node": "Trả lời Messenger", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false
+}

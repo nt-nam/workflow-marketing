@@ -1,0 +1,244 @@
+{
+  "id": "IbVIEU7YeFw8r6J4",
+  "name": "wf0-data-ingest",
+  "nodes": [
+    {
+      "id": "note-1",
+      "name": "Ghi chú",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [100, 20],
+      "parameters": {
+        "content": "## WF0 — Nạp dữ liệu dự án (PLAN §3)\nDán URL trang dự án vào form → fetch → Haiku trích xuất theo schema → owner duyệt qua Telegram → ghi bảng projects → embedding Gemini (768-dim, chuẩn hoá) → ghi project_chunks.\n\nCần credential: Anthropic (HTTP predefined `anthropicApi`), Telegram, Postgres (DB marketing), Google Gemini (HTTP predefined `googlePalmApi`).\n\nTODO còn lại: tải ảnh dự án về /home/node/data/images + ghi project_images.",
+        "height": 260,
+        "width": 460
+      }
+    },
+    {
+      "id": "form",
+      "name": "Form nhập URL",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [160, 380],
+      "parameters": {
+        "formTitle": "Nạp dự án BĐS",
+        "formDescription": "Dán URL trang giới thiệu dự án",
+        "formFields": {
+          "values": [
+            { "fieldLabel": "url", "fieldType": "text", "requiredField": true }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fetch",
+      "name": "Tải trang",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [380, 380],
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "options": { "timeout": 30000 }
+      }
+    },
+    {
+      "id": "md",
+      "name": "HTML sang Markdown",
+      "type": "n8n-nodes-base.markdown",
+      "typeVersion": 1,
+      "position": [600, 380],
+      "parameters": {
+        "mode": "htmlToMarkdown",
+        "html": "={{ $json.data }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "read-prompt",
+      "name": "Đọc prompt WF0",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [600, 560],
+      "parameters": {
+        "fileSelector": "/home/node/prompts/wf0-extract.md",
+        "options": {}
+      }
+    },
+    {
+      "id": "prompt-text",
+      "name": "Prompt thành text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [820, 560],
+      "parameters": {
+        "operation": "text",
+        "options": {}
+      }
+    },
+    {
+      "id": "claude",
+      "name": "Trích xuất (Haiku)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1040, 380],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "anthropic-version", "value": "2023-06-01" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'claude-haiku-4-5', max_tokens: 2048, system: $('Prompt thành text').item.json.data, messages: [{ role: 'user', content: $('HTML sang Markdown').item.json.data.slice(0, 100000) }] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "parse",
+      "name": "Parse JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1260, 380],
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.content[0].text;\nconst cleaned = raw.replace(/^```json\\s*/i, '').replace(/```\\s*$/, '').trim();\nconst data = JSON.parse(cleaned);\ndata.source_url = $('Form nhập URL').first().json.url;\nreturn [{ json: data }];"
+      }
+    },
+    {
+      "id": "tg-approve",
+      "name": "Owner duyệt dữ liệu",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1480, 380],
+      "parameters": {
+        "operation": "sendAndWait",
+        "chatId": "YOUR_CHAT_ID",
+        "message": "=📋 DỮ LIỆU DỰ ÁN MỚI — duyệt để đưa vào kho\n\nTên: {{ $json.name }}\nVị trí: {{ $json.location }}\nCĐT: {{ $json.developer }}\nGiá: {{ $json.price_range }}\nPháp lý: {{ $json.legal_status }}\nTiện ích: {{ ($json.amenities || []).join(', ') }}\n\n{{ $json.description }}\n\nNguồn: {{ $json.source_url }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "if-ok",
+      "name": "Được duyệt?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1700, 380],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "loose", "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.data?.approved ?? $json.approved }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "pg-insert",
+      "name": "Ghi vào projects (approved)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1920, 280],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO projects (name, slug, location, developer, price_range, legal_status, amenities, description, source_url, status) VALUES ($1, $2, $3, $4, $5, $6, string_to_array($7, '|'), $8, $9, 'approved') ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name, location=EXCLUDED.location, developer=EXCLUDED.developer, price_range=EXCLUDED.price_range, legal_status=EXCLUDED.legal_status, amenities=EXCLUDED.amenities, description=EXCLUDED.description, source_url=EXCLUDED.source_url, status='approved', updated_at=now() RETURNING id;",
+        "options": {
+          "queryReplacement": "={{ $('Parse JSON').item.json.name }},{{ $('Parse JSON').item.json.slug }},{{ $('Parse JSON').item.json.location }},{{ $('Parse JSON').item.json.developer }},{{ $('Parse JSON').item.json.price_range }},{{ $('Parse JSON').item.json.legal_status }},{{ ($('Parse JSON').item.json.amenities || []).join('|') }},{{ $('Parse JSON').item.json.description }},{{ $('Parse JSON').item.json.source_url }}"
+        }
+      }
+    },
+    {
+      "id": "pg-del-chunks",
+      "name": "Xoá chunks cũ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2140, 280],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM project_chunks WHERE metadata->>'project_slug' = $1;",
+        "options": {
+          "queryReplacement": "={{ $('Parse JSON').item.json.slug }}"
+        }
+      }
+    },
+    {
+      "id": "build-chunk",
+      "name": "Soạn chunk text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2360, 280],
+      "parameters": {
+        "jsCode": "const p = $('Parse JSON').first().json;\nconst projectId = $('Ghi vào projects (approved)').first().json.id;\nconst text = [\n  `Dự án: ${p.name}`,\n  p.location ? `Vị trí: ${p.location}` : null,\n  p.developer ? `Chủ đầu tư: ${p.developer}` : null,\n  p.price_range ? `Khoảng giá: ${p.price_range}` : null,\n  p.legal_status ? `Pháp lý: ${p.legal_status}` : null,\n  (p.amenities || []).length ? `Tiện ích: ${p.amenities.join(', ')}` : null,\n  p.description,\n].filter(Boolean).join('\\n');\nreturn [{ json: { text, metadata: { project_id: projectId, project_slug: p.slug } } }];"
+      }
+    },
+    {
+      "id": "gemini-embed",
+      "name": "Embedding (Gemini)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2580, 280],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ content: { parts: [{ text: $json.text }] }, outputDimensionality: 768 }) }}",
+        "options": { "timeout": 60000 }
+      }
+    },
+    {
+      "id": "norm-vector",
+      "name": "Chuẩn hoá vector",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2800, 280],
+      "parameters": {
+        "jsCode": "// Gemini embedding với outputDimensionality != 3072 cần tự chuẩn hoá (unit norm)\nconst values = $input.first().json.embedding.values;\nconst norm = Math.sqrt(values.reduce((s, v) => s + v * v, 0)) || 1;\nconst normalized = values.map(v => v / norm);\nreturn [{ json: {\n  vector_literal: '[' + normalized.join(',') + ']',\n  text: $('Soạn chunk text').first().json.text,\n  metadata: JSON.stringify($('Soạn chunk text').first().json.metadata),\n} }];"
+      }
+    },
+    {
+      "id": "pg-insert-chunk",
+      "name": "Ghi chunk",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3020, 280],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO project_chunks (text, metadata, embedding) VALUES ($1, $2::jsonb, $3::vector);",
+        "options": {
+          "queryReplacement": "={{ $json.text }},{{ $json.metadata }},{{ $json.vector_literal }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Form nhập URL": { "main": [[{ "node": "Tải trang", "type": "main", "index": 0 }]] },
+    "Tải trang": { "main": [[{ "node": "HTML sang Markdown", "type": "main", "index": 0 }]] },
+    "HTML sang Markdown": { "main": [[{ "node": "Đọc prompt WF0", "type": "main", "index": 0 }]] },
+    "Đọc prompt WF0": { "main": [[{ "node": "Prompt thành text", "type": "main", "index": 0 }]] },
+    "Prompt thành text": { "main": [[{ "node": "Trích xuất (Haiku)", "type": "main", "index": 0 }]] },
+    "Trích xuất (Haiku)": { "main": [[{ "node": "Parse JSON", "type": "main", "index": 0 }]] },
+    "Parse JSON": { "main": [[{ "node": "Owner duyệt dữ liệu", "type": "main", "index": 0 }]] },
+    "Owner duyệt dữ liệu": { "main": [[{ "node": "Được duyệt?", "type": "main", "index": 0 }]] },
+    "Được duyệt?": { "main": [[{ "node": "Ghi vào projects (approved)", "type": "main", "index": 0 }], []] },
+    "Ghi vào projects (approved)": { "main": [[{ "node": "Xoá chunks cũ", "type": "main", "index": 0 }]] },
+    "Xoá chunks cũ": { "main": [[{ "node": "Soạn chunk text", "type": "main", "index": 0 }]] },
+    "Soạn chunk text": { "main": [[{ "node": "Embedding (Gemini)", "type": "main", "index": 0 }]] },
+    "Embedding (Gemini)": { "main": [[{ "node": "Chuẩn hoá vector", "type": "main", "index": 0 }]] },
+    "Chuẩn hoá vector": { "main": [[{ "node": "Ghi chunk", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false
+}
